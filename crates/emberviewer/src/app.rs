@@ -13,12 +13,12 @@ use ember_web_proto::{WireNode, WireProvider};
 
 use crate::address_book::{AddressBook, Id, Node, DEFAULT_PORT};
 use crate::hub::HubRegistry;
-use crate::model::{format_value, label_fetch_step, TreeModel, LABEL_FETCH_RETRY_SECS};
+use crate::model::{format_value, label_fetch_step, Kind, TreeModel, LABEL_FETCH_RETRY_SECS};
 use crate::net::{ConnectionHandle, NetCommand, NetEvent};
 use crate::server::{self, ServerHandle};
 use crate::settings::{OrderBy, Settings, StartupMode};
 use crate::snapshot::Snapshot;
-use crate::snapshot_view::{RestoreWindow, SaveAction, SaveWindow};
+use crate::snapshot_view::{RestoreWindow, SaveAction, SaveWindow, Target};
 use crate::widgets::{
     clean_multiline, display_value, draw_indicator, draw_vmeter, format_suffix, is_meterable,
     lock_toggle, lockable, meter_range, meter_readout, render_function, slider_should_send,
@@ -86,6 +86,14 @@ struct Session {
     save_snapshot: Option<SaveWindow>,
     /// Open "restore a snapshot" window (a loaded file), if any.
     restore_snapshot: Option<RestoreWindow>,
+}
+
+impl Session {
+    /// Open the "save a snapshot" window. `branch` preselects one branch of the
+    /// tree.
+    fn open_save_snapshot(&mut self, branch: Option<Vec<u32>>) {
+        self.save_snapshot = Some(SaveWindow::new(branch));
+    }
 }
 
 /// TX/RX rates toward a device: bytes and S101 frames per second, each way.
@@ -660,6 +668,7 @@ impl App {
                         // ref-counts and leave orphaned device subscriptions).
                         for e in session.tree.entries.values_mut() {
                             e.requested = false;
+                            e.listed = false;
                         }
                     }
                     NetEvent::Document { roots, .. } => {
@@ -893,14 +902,6 @@ impl App {
         }
     }
 
-    /// Open the "save a snapshot" window for the active provider. `branch`
-    /// preselects one branch of the tree.
-    fn open_snapshot_window(&mut self, branch: Option<Vec<u32>>) {
-        if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
-            session.save_snapshot = Some(SaveWindow::new(branch));
-        }
-    }
-
     /// Pick a snapshot file and open the restore window for it.
     fn load_snapshot(&mut self) {
         let Some(path) = rfd::FileDialog::new()
@@ -916,11 +917,15 @@ impl App {
             .unwrap_or_else(|| path.display().to_string());
         match Snapshot::load_from(&path) {
             Ok(snapshot) => {
-                let count = snapshot.len();
+                let unreadable = snapshot.unreadable();
+                let count = snapshot.len() - unreadable;
                 if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
                     session.restore_snapshot = Some(RestoreWindow::new(snapshot, source.clone()));
                 }
                 self.status_line = format!("loaded {count} value(s) from {source}");
+                if unreadable > 0 {
+                    self.status_line += &format!(" - {unreadable} value(s) unreadable, left out");
+                }
             }
             Err(e) => self.status_line = format!("snapshot load failed: {e}"),
         }
@@ -938,17 +943,19 @@ impl App {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
+        let connected = session.status == Status::Connected;
         let mut commands: Vec<NetCommand> = Vec::new();
-        let mut request: Option<(Vec<Vec<u32>>, bool)> = None;
+        let mut request: Option<(Vec<Vec<u32>>, bool, bool)> = None;
         let (mut close_save, mut close_restore) = (false, false);
 
         if let Some(window) = &mut session.save_snapshot {
             if let SaveAction::Save {
                 branches,
                 with_read_only,
+                complete,
             } = window.show(ctx, &session.tree, &session.name, &mut commands)
             {
-                request = Some((branches, with_read_only));
+                request = Some((branches, with_read_only, complete));
             }
             close_save = !window.open;
         }
@@ -957,9 +964,12 @@ impl App {
             writes = window.show(
                 ctx,
                 &session.tree,
-                &session.name,
-                &session.addr,
-                armed,
+                Target {
+                    name: &session.name,
+                    addr: &session.addr,
+                    armed,
+                    connected,
+                },
                 &mut commands,
             );
             close_restore = !window.open;
@@ -971,22 +981,35 @@ impl App {
             session.restore_snapshot = None;
         }
         for (path, value) in writes {
-            // The value is optimistic until the device reports it back.
+            // Show the value at once, as the string editor does: many devices do
+            // not echo a set, and the row would stay "changes" forever. The value
+            // is optimistic until the device reports it back, and the read-back
+            // makes the device's own value win.
+            if let Some(e) = session.tree.entries.get_mut(&path) {
+                e.value = Some(value.clone());
+            }
             session.pending.insert(path.clone());
-            commands.push(NetCommand::SetValue(path, value));
+            commands.push(NetCommand::SetValue(path.clone(), value));
+            commands.push(NetCommand::RefreshValue(path));
         }
         for cmd in commands {
             session.handle.send(cmd);
         }
 
-        if let Some((branches, with_read_only)) = request {
-            self.write_snapshot(id, &branches, with_read_only);
+        if let Some((branches, with_read_only, complete)) = request {
+            self.write_snapshot(id, &branches, with_read_only, complete);
         }
     }
 
     /// Capture the branches of a session and write them to a file that the
-    /// operator selects.
-    fn write_snapshot(&mut self, id: Id, branches: &[Vec<u32>], with_read_only: bool) {
+    /// operator selects. `complete` is false if the tree was still loading.
+    fn write_snapshot(
+        &mut self,
+        id: Id,
+        branches: &[Vec<u32>],
+        with_read_only: bool,
+        complete: bool,
+    ) {
         let Some(session) = self.sessions.get(&id) else {
             return;
         };
@@ -1020,6 +1043,10 @@ impl App {
         match snapshot.save_to(&path) {
             Ok(()) => {
                 self.status_line = format!("saved {count} value(s) to {}", path.display());
+                if !complete {
+                    self.status_line +=
+                        " - the tree was still loading, so some values can be missing";
+                }
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.save_snapshot = None;
                 }
@@ -1207,10 +1234,13 @@ impl eframe::App for App {
                         ui.close();
                     }
                 });
-                let connected = self.active.and_then(|id| self.sessions.get(&id)).is_some();
+                let connected = self
+                    .active
+                    .and_then(|id| self.sessions.get(&id))
+                    .is_some_and(|s| s.status == Status::Connected);
                 ui.menu_button("Snapshot", |ui| {
                     if !connected {
-                        ui.weak("Open a provider first.");
+                        ui.weak("Connect to a provider first.");
                         return;
                     }
                     if ui
@@ -1218,7 +1248,10 @@ impl eframe::App for App {
                         .on_hover_text("Select branches of this tree and save their values")
                         .clicked()
                     {
-                        self.open_snapshot_window(None);
+                        if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id))
+                        {
+                            session.open_save_snapshot(None);
+                        }
                         ui.close();
                     }
                     if ui
@@ -2908,6 +2941,7 @@ fn render_entry(
         let has_matrix = entry.matrix.is_some();
         let has_function = entry.function.is_some();
         let requested = entry.requested;
+        let is_node = entry.kind == Kind::Node;
         let matrix_fetch = entry
             .matrix
             .as_ref()
@@ -2940,20 +2974,23 @@ fn render_entry(
                         .on_hover_text(hover);
                     label.context_menu(|ui| {
                         context_copy(ui, path, &identifier);
-                        ui.separator();
-                        if ui
-                            .button("Snapshot this branch…")
-                            .on_hover_text("Save the values below this node to a file")
-                            .clicked()
-                        {
-                            snapshot_branch = true;
-                            ui.close();
+                        // Matrices and functions hold no parameter values.
+                        if is_node {
+                            ui.separator();
+                            if ui
+                                .button("Snapshot this branch…")
+                                .on_hover_text("Save the values below this node to a file")
+                                .clicked()
+                            {
+                                snapshot_branch = true;
+                                ui.close();
+                            }
                         }
                     });
                     name_clicked = label.clicked();
                 });
         if snapshot_branch {
-            session.save_snapshot = Some(SaveWindow::new(Some(path.to_vec())));
+            session.open_save_snapshot(Some(path.to_vec()));
         }
         if name_clicked {
             header.toggle();

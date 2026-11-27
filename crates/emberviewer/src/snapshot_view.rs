@@ -19,8 +19,8 @@ const FETCH_MAX_TRIES: u8 = 4;
 /// How many directory requests to send in one frame. This keeps the load on a
 /// small device low.
 const FETCH_PER_FRAME: usize = 24;
-/// How many values to write in one step, and the pause between two steps. A
-/// restore of a large branch thus does not flood the device.
+/// How many values to write or read back in one step, and the pause between
+/// two steps. A restore of a large branch thus does not flood the device.
 const WRITE_BATCH: usize = 8;
 const WRITE_PAUSE_SECS: f64 = 0.05;
 /// How often to match the file against the live tree again.
@@ -81,6 +81,9 @@ pub enum SaveAction {
     Save {
         branches: Vec<Vec<u32>>,
         with_read_only: bool,
+        /// False if the app was still reading the tree, so the file can lack
+        /// some values.
+        complete: bool,
     },
 }
 
@@ -205,6 +208,7 @@ impl SaveWindow {
                         action = SaveAction::Save {
                             branches: branches.clone(),
                             with_read_only: self.with_read_only,
+                            complete: ready,
                         };
                     }
                     ui.label(format!(
@@ -302,6 +306,16 @@ fn select_box(
     true
 }
 
+/// The provider that a restore writes to.
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    pub name: &'a str,
+    pub addr: &'a str,
+    /// Whether the safety lock lets the app write.
+    pub armed: bool,
+    pub connected: bool,
+}
+
 /// The window that puts the values of a snapshot back into a device.
 pub struct RestoreWindow {
     /// The name of the file, for the operator.
@@ -320,6 +334,10 @@ pub struct RestoreWindow {
     /// How many writes the current restore holds and has sent.
     total: usize,
     sent: usize,
+    /// The paths that the last restore wrote. Verify reads them back.
+    written: Vec<Vec<u32>>,
+    /// The read-back requests that wait for their turn.
+    refresh: Vec<Vec<u32>>,
     last_write: f64,
     report: Option<String>,
     pub open: bool,
@@ -342,6 +360,8 @@ impl RestoreWindow {
             queue: Vec::new(),
             total: 0,
             sent: 0,
+            written: Vec::new(),
+            refresh: Vec::new(),
             last_write: 0.0,
             report: None,
             open: true,
@@ -356,15 +376,27 @@ impl RestoreWindow {
         &mut self,
         ctx: &egui::Context,
         tree: &TreeModel,
-        target: &str,
-        target_addr: &str,
-        armed: bool,
+        target: Target,
         commands: &mut Vec<NetCommand>,
     ) -> Vec<(Vec<u32>, Value)> {
+        let Target {
+            name: target,
+            addr: target_addr,
+            armed,
+            connected,
+        } = target;
         let now = ctx.input(|i| i.time);
-        if !armed {
-            // The operator closed the safety lock. Stop a restore that runs.
+        if (!armed || !connected) && !self.queue.is_empty() {
+            // The operator closed the safety lock, or the device went away. Stop
+            // a restore that runs.
             self.queue.clear();
+            self.report = Some(format!(
+                "stopped after {} of {} value(s)",
+                self.sent, self.total
+            ));
+        }
+        if !connected {
+            self.refresh.clear();
         }
         // Match the file against the live tree again from time to time. The tree
         // grows while the app reads it, so more items become ready.
@@ -423,23 +455,25 @@ impl RestoreWindow {
                 self.table(ui, (ui.available_height() - 34.0).max(60.0));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let busy = !self.queue.is_empty();
+                    let busy = !self.queue.is_empty() || !self.refresh.is_empty();
                     if ui
                         .add_enabled(
-                            counts.ready > 0 && !busy && armed,
+                            counts.ready > 0 && !busy && armed && connected,
                             egui::Button::new(format!("Apply {} value(s)", counts.ready)),
                         )
                         .on_hover_text("Write the selected values to the device")
-                        .on_disabled_hover_text(if armed {
-                            "Select the rows to write"
-                        } else {
+                        .on_disabled_hover_text(if !connected {
+                            "The provider is not connected."
+                        } else if !armed {
                             "The safety lock is closed. Open the padlock to write values."
+                        } else {
+                            "Select the rows to write"
                         })
                         .clicked()
                     {
                         apply = true;
                     }
-                    if busy {
+                    if !self.queue.is_empty() {
                         ui.add(
                             egui::ProgressBar::new(self.sent as f32 / self.total.max(1) as f32)
                                 .desired_width(140.0)
@@ -447,15 +481,22 @@ impl RestoreWindow {
                         );
                     }
                     if ui
-                        .add_enabled(self.total > 0 && !busy, egui::Button::new("Verify"))
-                        .on_hover_text("Read the values back from the device")
+                        .add_enabled(
+                            !self.written.is_empty() && !busy && connected,
+                            egui::Button::new("Verify"),
+                        )
+                        .on_hover_text("Read the values of the last apply back from the device")
                         .clicked()
                     {
                         verify = true;
                     }
                     if waiting > 0 {
                         ui.spinner();
-                        ui.weak(format!("reading {waiting} node(s)…"));
+                        ui.weak(format!("{} value(s) still loading", counts.loading))
+                            .on_hover_text(format!(
+                                "The app reads {waiting} node(s). Apply writes only the \
+                                 values that are ready: wait, or apply again later."
+                            ));
                     }
                     if let Some(report) = &self.report {
                         ui.label(report.clone());
@@ -475,35 +516,44 @@ impl RestoreWindow {
                     _ => None,
                 })
                 .collect();
+            self.written = self.queue.iter().map(|(path, _)| path.clone()).collect();
             self.queue.reverse(); // The queue is drained from the end.
             self.total = self.queue.len();
             self.sent = 0;
             self.report = None;
         }
         if verify {
-            // Only the selected rows, so that a large file does not put a burst
-            // of requests on the device.
-            for (plan, picked) in self.plans.iter().zip(&self.picked) {
-                match plan.path() {
-                    Some(path) if *picked => commands.push(NetCommand::RefreshValue(path.to_vec())),
-                    _ => {}
-                }
-            }
-            self.planned_at = f64::NEG_INFINITY;
+            // Only the values of the last apply, in the same steps as the writes,
+            // so that a large file does not put a burst of requests on the device.
+            self.refresh = self.written.iter().rev().cloned().collect();
+            self.report = None;
         }
 
-        // Write one batch, then wait. This keeps a small device responsive.
-        if !self.queue.is_empty() {
+        // Send one batch, then wait. This keeps a small device responsive.
+        if !self.queue.is_empty() || !self.refresh.is_empty() {
             if now - self.last_write >= WRITE_PAUSE_SECS {
                 self.last_write = now;
-                for _ in 0..WRITE_BATCH {
-                    let Some(write) = self.queue.pop() else { break };
-                    self.sent += 1;
-                    writes.push(write);
-                }
-                if self.queue.is_empty() {
-                    self.report = Some(format!("applied {} value(s)", self.sent));
-                    self.planned_at = f64::NEG_INFINITY; // Show the new state.
+                if !self.queue.is_empty() {
+                    for _ in 0..WRITE_BATCH {
+                        let Some(write) = self.queue.pop() else { break };
+                        self.sent += 1;
+                        writes.push(write);
+                    }
+                    if self.queue.is_empty() {
+                        self.report = Some(format!("applied {} value(s)", self.sent));
+                        self.planned_at = f64::NEG_INFINITY; // Show the new state.
+                    }
+                } else {
+                    for _ in 0..WRITE_BATCH {
+                        let Some(path) = self.refresh.pop() else {
+                            break;
+                        };
+                        commands.push(NetCommand::RefreshValue(path));
+                    }
+                    if self.refresh.is_empty() {
+                        self.report = Some(format!("read back {} value(s)", self.written.len()));
+                        self.planned_at = f64::NEG_INFINITY;
+                    }
                 }
             }
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(WRITE_PAUSE_SECS));
@@ -517,6 +567,16 @@ impl RestoreWindow {
     fn header(&self, ui: &mut egui::Ui, target: &str, target_addr: &str) {
         ui.horizontal_wrapped(|ui| {
             ui.strong(&self.source);
+            let unreadable = self.snapshot.unreadable();
+            if unreadable > 0 {
+                ui.label(
+                    egui::RichText::new(format!("{unreadable} value(s) unreadable"))
+                        .color(egui::Color32::from_rgb(200, 80, 60)),
+                )
+                .on_hover_text(
+                    "The file holds values that this version cannot read. They are left out.",
+                );
+            }
             ui.weak(format!(
                 "· {} parameter(s) · from {} ({}) · {}",
                 self.items.len(),
@@ -563,7 +623,8 @@ impl RestoreWindow {
             ui.separator();
             ui.label(format!("{} to write", counts.ready));
             if counts.blocked > 0 {
-                ui.weak(format!("· {} read-only", counts.blocked));
+                ui.weak(format!("· {} cannot be written", counts.blocked))
+                    .on_hover_text("Read-only, a stream, or a value of another type");
             }
             if counts.missing > 0 {
                 ui.weak(format!("· {} not found", counts.missing));
@@ -644,7 +705,9 @@ impl Counts {
         for (i, plan) in plans.iter().enumerate() {
             match plan {
                 Plan::Write { .. } if picked.get(i).copied().unwrap_or(false) => counts.ready += 1,
-                Plan::ReadOnly { .. } | Plan::BadType { .. } => counts.blocked += 1,
+                Plan::ReadOnly { .. } | Plan::BadType { .. } | Plan::Stream { .. } => {
+                    counts.blocked += 1
+                }
                 Plan::Missing => counts.missing += 1,
                 Plan::Loading { .. } => counts.loading += 1,
                 _ => {}
@@ -681,6 +744,9 @@ fn prefetch_walk(
         return 0;
     }
     if entry.children.is_empty() {
+        if entry.listed {
+            return 0; // The device says that the node is empty.
+        }
         return usize::from(prefetch.ask(path, now, entry.matrix.is_some(), commands));
     }
     entry

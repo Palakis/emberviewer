@@ -45,10 +45,11 @@ by default - a restore cannot write them.
 
 **Restore:** *Snapshot → Restore…* and pick the file. Every captured parameter is stored with its
 full path **from the device root**, so there is no root to choose: the app locates each one by
-identifier (falling back to its number, which makes a renumbered tree still match) and shows the
-saved value next to the live one, marked *changes*, *same*, *read-only* or *not found*. Tick the
-rows you want and hit **Apply** - a partial restore is just a smaller selection. Writes are paced in
-small batches so an embedded device is not flooded, and **Verify** reads the values back.
+identifier, so a renumbered tree still matches (the number is used only for elements without an
+identifier, never to match an element that now has another name). It shows the saved value next to
+the live one, marked *changes*, *same*, *read-only*, *stream* or *not found*. Tick the rows you want
+and hit **Apply** - a partial restore is just a smaller selection. Writes are paced in small batches
+so an embedded device is not flooded, and **Verify** reads the applied values back.
 
 Snapshots are plain JSON (provider, address, capture time, then the element tree), so they diff and
 version-control cleanly.

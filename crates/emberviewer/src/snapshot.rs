@@ -115,6 +115,8 @@ pub enum Plan {
     ReadOnly { path: Vec<u32> },
     /// The captured value does not fit the parameter on the device.
     BadType { path: Vec<u32> },
+    /// The parameter on the device is a stream: its value is a live measurement.
+    Stream { path: Vec<u32> },
     /// The tree does not hold this part yet. Ask this node for its children.
     Loading { fetch: Vec<u32> },
     /// The device does not have the parameter.
@@ -123,12 +125,14 @@ pub enum Plan {
 
 impl Plan {
     /// The live path, if the parameter was found.
+    #[cfg(test)]
     pub fn path(&self) -> Option<&[u32]> {
         match self {
             Plan::Write { path, .. }
             | Plan::Same { path }
             | Plan::ReadOnly { path }
-            | Plan::BadType { path } => Some(path),
+            | Plan::BadType { path }
+            | Plan::Stream { path } => Some(path),
             _ => None,
         }
     }
@@ -145,6 +149,7 @@ impl Plan {
             Plan::Same { .. } => "same",
             Plan::ReadOnly { .. } => "read-only",
             Plan::BadType { .. } => "type",
+            Plan::Stream { .. } => "stream",
             Plan::Loading { .. } => "loading…",
             Plan::Missing => "not found",
         }
@@ -192,6 +197,12 @@ impl Snapshot {
     /// How many parameters the snapshot holds.
     pub fn len(&self) -> usize {
         self.roots.iter().map(count_values).sum()
+    }
+
+    /// How many stored values this version cannot read. [`Snapshot::items`]
+    /// leaves them out.
+    pub fn unreadable(&self) -> usize {
+        self.len() - self.items().len()
     }
 
     /// Read a snapshot from a file.
@@ -369,11 +380,11 @@ impl<'a> Resolver<'a> {
 
 /// Find one child of `parent` by identifier, then by number.
 fn step(tree: &TreeModel, parent: &[u32], number: u32, id: &str) -> Found {
-    let children: &[Vec<u32>] = if parent.is_empty() {
-        &tree.roots
+    let (children, listed): (&[Vec<u32>], bool) = if parent.is_empty() {
+        (&tree.roots, false)
     } else {
         match tree.get(parent) {
-            Some(entry) => &entry.children,
+            Some(entry) => (&entry.children, entry.listed),
             // The parent is gone from the tree: ask for it again.
             None => return Found::Fetch(parent.to_vec()),
         }
@@ -386,12 +397,17 @@ fn step(tree: &TreeModel, parent: &[u32], number: u32, id: &str) -> Found {
             return Found::Path(path.clone());
         }
     }
-    if let Some(path) = children.iter().find(|c| c.last() == Some(&number)) {
+    // The number alone finds the element only when one side has no identifier.
+    // A child with another identifier is another element that took the number.
+    if let Some(path) = children.iter().find(|c| {
+        c.last() == Some(&number)
+            && (id.is_empty() || tree.get(c).is_none_or(|e| e.identifier.is_empty()))
+    }) {
         return Found::Path(path.clone());
     }
-    if children.is_empty() {
+    if children.is_empty() && !listed {
         // The app fetches a directory in one step, so an empty list means that
-        // this part of the tree is not read yet.
+        // this part of the tree is not read yet, unless the device said so.
         Found::Fetch(parent.to_vec())
     } else {
         Found::Missing
@@ -418,6 +434,9 @@ pub fn plan_all(tree: &TreeModel, items: &[Item]) -> Vec<Plan> {
 /// Decide what to do with one captured value on a live parameter.
 fn plan_for(entry: &Entry, path: &[u32], value: &Value) -> Plan {
     let path = path.to_vec();
+    if entry.stream_identifier.is_some() {
+        return Plan::Stream { path };
+    }
     let Some(value) = coerce(entry, value) else {
         return Plan::BadType { path };
     };
@@ -525,8 +544,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use ember_proto::glow::{
-        access, parameter_type, NodeContents, ParameterContents, QualifiedNode, QualifiedParameter,
-        RelativeOid, Root, RootElement, RootElementCollection, RootElementEntry,
+        access, parameter_type, ElementCollection, NodeContents, ParameterContents, QualifiedNode,
+        QualifiedParameter, RelativeOid, Root, RootElement, RootElementCollection,
+        RootElementEntry,
     };
 
     fn node_doc(path: &[u32], id: &str) -> Root {
@@ -766,6 +786,100 @@ mod tests {
         let plans = plan_all(&tree, &snap.items());
         assert_eq!(plans[0].path(), Some(&[1, 7, 1][..]));
         assert!(plans[0].is_writable());
+    }
+
+    /// The device now has another parameter at the captured number. The restore
+    /// must not write the captured value into it.
+    #[test]
+    fn restore_does_not_follow_a_reused_number() {
+        let snap = Snapshot::capture(&sample_tree(), &[vec![1, 1, 1]], "Desk", "", false);
+        let mut tree = TreeModel::new();
+        tree.merge(node_doc(&[1], "Root"));
+        tree.merge(node_doc(&[1, 1], "Audio"));
+        tree.merge(param_doc(
+            &[1, 1, 1],
+            "trim", // was "gain"
+            Value::Integer(0),
+            access::READ_WRITE,
+            parameter_type::INTEGER,
+        ));
+        assert_eq!(plan_all(&tree, &snap.items()), vec![Plan::Missing]);
+    }
+
+    /// An element without an identifier is still found by its number.
+    #[test]
+    fn restore_finds_an_element_without_identifier_by_number() {
+        let snap = Snapshot::capture(&sample_tree(), &[vec![1, 1, 1]], "Desk", "", false);
+        let mut tree = TreeModel::new();
+        tree.merge(node_doc(&[1], "Root"));
+        tree.merge(node_doc(&[1, 1], ""));
+        tree.merge(param_doc(
+            &[1, 1, 1],
+            "gain",
+            Value::Integer(0),
+            access::READ_WRITE,
+            parameter_type::INTEGER,
+        ));
+        let plans = plan_all(&tree, &snap.items());
+        assert_eq!(plans[0].path(), Some(&[1, 1, 1][..]));
+    }
+
+    /// A node that the device lists as empty reports "missing" at once, not
+    /// "loading".
+    #[test]
+    fn restore_trusts_an_empty_listed_node() {
+        let snap = Snapshot::capture(&sample_tree(), &[vec![1, 1]], "Desk", "", false);
+        let mut tree = TreeModel::new();
+        tree.merge(Root::from_element(RootElement::QualifiedNode(
+            QualifiedNode {
+                path: RelativeOid::from_arcs(&[1]),
+                contents: Some(NodeContents {
+                    identifier: Some("Root".into()),
+                    ..Default::default()
+                }),
+                children: Some(ElementCollection(vec![])),
+            },
+        )));
+        let plans = plan_all(&tree, &snap.items());
+        assert!(plans.iter().all(|p| *p == Plan::Missing), "{plans:?}");
+    }
+
+    /// A parameter that is a stream on the device is not written.
+    #[test]
+    fn restore_leaves_a_stream_parameter() {
+        let snap = Snapshot::capture(&sample_tree(), &[vec![1, 1, 1]], "Desk", "", false);
+        let mut tree = sample_tree();
+        tree.merge(param_doc(
+            &[1, 1, 1],
+            "gain",
+            Value::Integer(0),
+            access::READ_WRITE,
+            parameter_type::INTEGER,
+        ));
+        tree.entries
+            .get_mut(&[1, 1, 1][..])
+            .unwrap()
+            .stream_identifier = Some(3);
+        assert_eq!(
+            plan_all(&tree, &snap.items()),
+            vec![Plan::Stream {
+                path: vec![1, 1, 1]
+            }]
+        );
+    }
+
+    /// A value that this version cannot read is counted, not lost in silence.
+    #[test]
+    fn unreadable_values_are_counted() {
+        let snap: Snapshot = serde_json::from_str(
+            r#"{"format":1,"roots":[{"number":1,"identifier":"a","children":[
+                {"number":1,"identifier":"ok","value":{"int":1}},
+                {"number":2,"identifier":"bad","value":{"oct":"not base64!"}}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap.items().len(), 1);
+        assert_eq!(snap.unreadable(), 1);
     }
 
     /// A parameter that the app did not read yet reports the node to fetch, and

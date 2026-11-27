@@ -117,6 +117,10 @@ pub struct Entry {
     pub children: Vec<Vec<u32>>,
     /// Whether we have already issued `getDirectory` for this node's children.
     pub requested: bool,
+    /// Whether the provider has sent this element's `children` collection. An
+    /// empty `children` list then means the element really has none, not that
+    /// it has not been read yet.
+    pub listed: bool,
     /// Matrix detail (for `Kind::Matrix`).
     pub matrix: Option<MatrixInfo>,
     /// Function detail (for `Kind::Function`).
@@ -143,6 +147,7 @@ impl Entry {
             is_online: true,
             children: Vec::new(),
             requested: false,
+            listed: false,
             matrix: None,
             function: None,
         }
@@ -345,6 +350,7 @@ impl TreeModel {
             }
         }
         if let Some(coll) = children {
+            self.entries.get_mut(&path).unwrap().listed = true;
             for entry in coll.0 {
                 self.ingest_element(&path, entry.0);
             }
@@ -545,6 +551,7 @@ impl TreeModel {
         // sub-tree inline as the matrix's `children` (the `labels[].basePath`
         // Labels/targets/sources nodes). Ingest them so the names resolve.
         if let Some(coll) = children {
+            self.entries.get_mut(&path).unwrap().listed = true;
             for entry in coll.0 {
                 self.ingest_element(&path, entry.0);
             }
@@ -1343,6 +1350,25 @@ mod tests {
         // [0,1] is linked under [0].
         assert_eq!(tree.get(&[0]).unwrap().children, vec![vec![0, 1]]);
         assert_eq!(tree.get(&[0, 1]).unwrap().kind, Kind::Node);
+    }
+
+    /// A node sent with an empty `children` collection is known to be empty; a
+    /// node sent without one is not read yet.
+    #[test]
+    fn empty_children_collection_marks_the_node_listed() {
+        let mut tree = TreeModel::new();
+        tree.merge(node_doc(&[0], "Root"));
+        assert!(!tree.get(&[0]).unwrap().listed);
+        tree.merge(Root::from_element(RootElement::QualifiedNode(
+            QualifiedNode {
+                path: RelativeOid::from_arcs(&[0]),
+                contents: None,
+                children: Some(ElementCollection(vec![])),
+            },
+        )));
+        let root = tree.get(&[0]).unwrap();
+        assert!(root.listed);
+        assert!(root.children.is_empty());
     }
 
     #[test]
